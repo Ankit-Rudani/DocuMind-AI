@@ -1,9 +1,9 @@
 """
-Smart Academic Notes - AI-Powered Knowledge Synthesis Platform
+DocuMindAI - AI-Powered Knowledge Synthesis Platform
 
-This is the core application logic for the Smart Academic Notes platform. 
-It integrates state-of-the-art Natural Language Processing (NLP) models, 
-vector databases, and cloud storage to transform academic PDFs and lecture notes 
+This is the core application logic for the DocuMindAI platform.
+It integrates state-of-the-art Natural Language Processing (NLP) models,
+vector databases, and cloud storage to transform academic PDFs and lecture notes
 into high-density, searchable knowledge bases.
 
 Key Features:
@@ -11,22 +11,34 @@ Key Features:
     - Vector Embedding Generation (via Hugging Face Inference API)
     - Semantic Search & RAG-based Querying (using Pinecone Vector Database)
     - Multimodal AI Summarization (powered by Google Gemini 2.5 Flash)
-    - Administrative Dashboards & JWT-based Authentication (Supabase Auth)
+    - Administrative Dashboards & JWT-based Authentication
     - Automated PDF Generation for summarized findings (ReportLab)
 
 Architecture Overview:
     The application follows a standard Flask backend pattern with heavy usage
-    of deferred initializations (Lazy Loading) for AI services to optimize 
+    of deferred initializations (Lazy Loading) for AI services to optimize
     startup latency and memory footprint.
 """
 
 import os
+import secrets
+import smtplib
+import ssl
 from typing import List
 from dotenv import load_dotenv
 import jwt
+from email.message import EmailMessage
 from datetime import datetime, timedelta, timezone
 from functools import wraps
-from flask import Flask, Response, render_template, request, jsonify, session, send_from_directory
+from flask import (
+    Flask,
+    Response,
+    render_template,
+    request,
+    jsonify,
+    session,
+    send_from_directory,
+)
 from flask_cors import CORS
 import logging
 from threading import Timer
@@ -36,7 +48,6 @@ import time
 import warnings
 import httpx
 from retry import retry
-import postgrest.exceptions
 import fitz  #  for PDF processing
 from reportlab.lib.pagesizes import letter
 from reportlab.lib import colors
@@ -69,14 +80,14 @@ warnings.filterwarnings("ignore", message=".*pydantic.*")
 
 # Initialize Flask app
 app = Flask(__name__)
-load_dotenv()
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+load_dotenv(os.path.join(BASE_DIR, ".env"))
 app.secret_key = os.getenv("FLASK_SECRET_KEY", "fallback-secret-key-change-this")
 CORS(app)
 
 # Environment Variables
 try:
-    SUPABASE_URL = os.getenv("SUPABASE_URL")
-    SUPABASE_KEY = os.getenv("SUPABASE_KEY")
+    MONGODB_URI = os.getenv("MONGODB_URI")
     GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
     CLOUDINARY_CLOUD_NAME = os.getenv("CLOUDINARY_CLOUD_NAME")
     CLOUDINARY_API_KEY = os.getenv("CLOUDINARY_API_KEY")
@@ -84,12 +95,19 @@ try:
     JWT_SECRET = os.getenv("JWT_SECRET")
     PINECONE_API_KEY = os.getenv("PINECONE_API_KEY")
     PINECONE_INDEX_NAME = os.getenv("PINECONE_INDEX_NAME")
-    HUGGINGFACE_API_KEY = os.getenv("HUGGINGFACE_API_KEY")
+    HUGGINGFACE_API_KEY = os.getenv("HUGGINGFACE_API_KEY") or os.getenv(
+        "HUGGINGFACEHUB_API_TOKEN"
+    )
+    HUGGINGFACEHUB_API_TOKEN = os.getenv("HUGGINGFACEHUB_API_TOKEN")
+    SMTP_SERVER = os.getenv("SMTP_SERVER")
+    SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
+    SMTP_USERNAME = os.getenv("SMTP_USERNAME")
+    SMTP_PASSWORD = os.getenv("SMTP_PASSWORD")
+    SMTP_SENDER = os.getenv("SMTP_SENDER") or SMTP_USERNAME
 
     if not all(
         [
-            SUPABASE_URL,
-            SUPABASE_KEY,
+            MONGODB_URI,
             GOOGLE_API_KEY,
             CLOUDINARY_CLOUD_NAME,
             CLOUDINARY_API_KEY,
@@ -98,6 +116,12 @@ try:
             PINECONE_API_KEY,
             PINECONE_INDEX_NAME,
             HUGGINGFACE_API_KEY,
+            HUGGINGFACEHUB_API_TOKEN,
+            SMTP_SERVER,
+            SMTP_PORT,
+            SMTP_USERNAME,
+            SMTP_PASSWORD,
+            SMTP_SENDER,
         ]
     ):
         raise ValueError("Missing required environment variables")
@@ -107,18 +131,171 @@ except Exception as e:
     raise
 
 
+class DatabaseAPIError(Exception):
+    """Raised when a MongoDB-backed query operation fails."""
+
+
+class DatabaseResult:
+    def __init__(self, data=None, count=None):
+        self.data = data or []
+        self.count = count
+
+
+class MongoQuery:
+    def __init__(self, collection):
+        self.collection = collection
+        self.filters = {}
+        self.operation = "select"
+        self.payload = None
+        self.projection = None
+        self.count_requested = False
+        self.sort_field = None
+        self.sort_desc = False
+        self.limit_count = None
+
+    def select(self, columns="*", count=None):
+        self.operation = "select"
+        self.count_requested = count == "exact"
+        if columns and columns != "*":
+            fields = [field.strip() for field in columns.split(",") if field.strip()]
+            self.projection = {field: 1 for field in fields}
+            self.projection["_id"] = 0
+        else:
+            self.projection = {"_id": 0}
+        return self
+
+    def insert(self, payload):
+        self.operation = "insert"
+        self.payload = payload
+        return self
+
+    def update(self, payload):
+        self.operation = "update"
+        self.payload = payload
+        return self
+
+    def delete(self):
+        self.operation = "delete"
+        return self
+
+    def eq(self, field, value):
+        self.filters[field] = value
+        return self
+
+    def gte(self, field, value):
+        current = self.filters.get(field, {})
+        if not isinstance(current, dict):
+            current = {"$eq": current}
+        current["$gte"] = value
+        self.filters[field] = current
+        return self
+
+    def order(self, field, desc=False):
+        self.sort_field = field
+        self.sort_desc = desc
+        return self
+
+    def limit(self, count):
+        self.limit_count = count
+        return self
+
+    def execute(self):
+        try:
+            if self.operation == "insert":
+                return self._execute_insert()
+            if self.operation == "update":
+                return self._execute_update()
+            if self.operation == "delete":
+                return self._execute_delete()
+            return self._execute_select()
+        except Exception as e:
+            raise DatabaseAPIError(str(e)) from e
+
+    def _execute_select(self):
+        cursor = self.collection.find(self.filters, self.projection)
+        if self.sort_field:
+            direction = -1 if self.sort_desc else 1
+            cursor = cursor.sort(self.sort_field, direction)
+        if self.limit_count:
+            cursor = cursor.limit(self.limit_count)
+        data = [self._serialize(document) for document in cursor]
+        count = (
+            self.collection.count_documents(self.filters)
+            if self.count_requested
+            else None
+        )
+        return DatabaseResult(data=data, count=count)
+
+    def _execute_insert(self):
+        documents = self.payload if isinstance(self.payload, list) else [self.payload]
+        prepared_documents = [
+            self._prepare_insert(dict(document)) for document in documents
+        ]
+        if len(prepared_documents) == 1:
+            self.collection.insert_one(prepared_documents[0])
+        else:
+            self.collection.insert_many(prepared_documents)
+        return DatabaseResult(
+            data=[self._serialize(document) for document in prepared_documents]
+        )
+
+    def _execute_update(self):
+        update_data = dict(self.payload or {})
+        update_data["updated_at"] = datetime.now(timezone.utc).isoformat()
+        self.collection.update_many(self.filters, {"$set": update_data})
+        return self._execute_select()
+
+    def _execute_delete(self):
+        self.collection.delete_many(self.filters)
+        return DatabaseResult(data=[])
+
+    def _prepare_insert(self, document):
+        now = datetime.now(timezone.utc).isoformat()
+        document.setdefault("id", str(uuid.uuid4()))
+        document.setdefault("created_at", now)
+        if self.collection.name in {"users", "notes"}:
+            document.setdefault("updated_at", now)
+        if self.collection.name == "users":
+            document.setdefault("tier", "free")
+        if self.collection.name == "notes":
+            document.setdefault("deleted", False)
+        return document
+
+    @staticmethod
+    def _serialize(document):
+        serialized = dict(document)
+        serialized.pop("_id", None)
+        return serialized
+
+
+class MongoDatabaseAdapter:
+    def __init__(self, database):
+        self.database = database
+
+    def table(self, name):
+        return MongoQuery(self.database[name])
+
+    def ensure_indexes(self):
+        self.database.users.create_index("email", unique=True)
+        self.database.notes.create_index([("user_id", 1), ("created_at", -1)])
+        self.database.notes.create_index("id", unique=True)
+        self.database.chats.create_index([("user_id", 1), ("created_at", -1)])
+        self.database.chats.create_index("note_id")
+
+
 # Lazy Initializer for services
 class LazyInitializer:
     """
     Singleton-style manager for deferred service initializations.
 
-    This class handles the 'lazy' creation of Supabase, Pinecone, Cloudinary,
+    This class handles the lazy creation of MongoDB, Pinecone, Cloudinary,
     and Generative AI clients. This ensures that the Flask application can boot
-    instantly and only allocates heavy AI resources when an actual request 
+    instantly and only allocates heavy AI resources when an actual request
     requires them.
     """
+
     def __init__(self):
-        self._supabase = None
+        self._database = None
         self._pinecone_client = None
         self._pinecone_index = None
         self._cloudinary = None
@@ -126,17 +303,25 @@ class LazyInitializer:
         self._llm = None
         self._nltk_initialized = False
 
-    def get_supabase(self):
-        if self._supabase is None:
-            from supabase import create_client
+    def get_database(self):
+        if self._database is None:
+            from pymongo import MongoClient
+            from pymongo.errors import ConfigurationError
 
             try:
-                self._supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
-                logger.info("Supabase client initialized")
+                client = MongoClient(MONGODB_URI, serverSelectionTimeoutMS=5000)
+                client.admin.command("ping")
+                try:
+                    database = client.get_default_database()
+                except ConfigurationError:
+                    database = client["documindai"]
+                self._database = MongoDatabaseAdapter(database)
+                self._database.ensure_indexes()
+                logger.info("MongoDB client initialized")
             except Exception as e:
-                logger.error(f"Error initializing Supabase: {str(e)}")
+                logger.error(f"Error initializing MongoDB: {str(e)}")
                 raise
-        return self._supabase
+        return self._database
 
     def get_cloudinary(self):
         if self._cloudinary is None:
@@ -340,10 +525,10 @@ def rate_limit_llm(func, *args, max_retries=3, delay=2):
 # Database initialization
 def init_db():
     try:
-        supabase = lazy_init.get_supabase()
-        supabase.table("users").select("*").limit(1).execute()
+        database = lazy_init.get_database()
+        database.table("users").select("*").limit(1).execute()
         logger.info("Database tables verified")
-    except postgrest.exceptions.APIError as e:
+    except DatabaseAPIError as e:
         logger.error(f"Error verifying database tables: {str(e)}")
         raise
 
@@ -567,6 +752,33 @@ def markdown_to_html(text):
         return text
 
 
+def generate_otp():
+    return f"{secrets.randbelow(1_000_000):06d}"
+
+
+def send_signup_otp(email, otp):
+    print(f"--- MOCK OTP FOR {email}: {otp} ---", flush=True)
+    
+    if SMTP_USERNAME == "yourname@gmail.com":
+        print("Skipping actual email send because SMTP_USERNAME is placeholder.", flush=True)
+        return
+
+    message = EmailMessage()
+    message["Subject"] = "Your DocuMindAI verification code"
+    message["From"] = SMTP_SENDER
+    message["To"] = email
+    message.set_content(
+        f"Welcome to DocuMindAI.\n\nYour signup verification code is: {otp}\n\n"
+        "This code expires in 10 minutes."
+    )
+
+    context = ssl.create_default_context()
+    with smtplib.SMTP(SMTP_SERVER, SMTP_PORT, timeout=20) as smtp:
+        smtp.starttls(context=context)
+        smtp.login(SMTP_USERNAME, SMTP_PASSWORD)
+        smtp.send_message(message)
+
+
 @timeout(120)
 def summarize_text(text):
     """
@@ -644,9 +856,9 @@ def upload_to_cloudinary(file_content, resource_type, folder):
 
 @retry(httpx.ConnectError, tries=3, delay=1, backoff=2)
 def check_pdf_count(user_id, twenty_four_hours_ago):
-    supabase = lazy_init.get_supabase()
+    database = lazy_init.get_database()
     return (
-        supabase.table("notes")
+        database.table("notes")
         .select("*", count="exact")
         .eq("user_id", user_id)
         .eq("file_type", "pdf")
@@ -658,9 +870,9 @@ def check_pdf_count(user_id, twenty_four_hours_ago):
 
 @retry(httpx.ConnectError, tries=3, delay=1, backoff=2)
 def check_chat_count(user_id, twenty_four_hours_ago):
-    supabase = lazy_init.get_supabase()
+    database = lazy_init.get_database()
     return (
-        supabase.table("chats")
+        database.table("chats")
         .select("*", count="exact")
         .eq("user_id", user_id)
         .gte("created_at", twenty_four_hours_ago.isoformat())
@@ -689,65 +901,46 @@ def signup():
     """
     Endpoint for user registration and identity initiation.
 
-    Performs duplicate detection, triggers Supabase's OTP email process, 
+    Performs duplicate detection, sends an SMTP OTP email,
     and establishes a temporary session for verification.
     """
     try:
         data = request.json
-        email = data.get("email")
+        email = (data.get("email") or "").strip().lower()
         password = data.get("password")
 
         if not email or not password:
             logger.warning("Missing email or password in signup request")
             return jsonify({"error": "Email and password required"}), 400
 
-        supabase = lazy_init.get_supabase()
+        database = lazy_init.get_database()
         try:
             existing_user = (
-                supabase.table("users").select("*").eq("email", email).execute()
+                database.table("users").select("*").eq("email", email).execute()
             )
             if existing_user.data:
                 logger.warning(f"User already exists: {email}")
                 return jsonify({"error": "User already exists"}), 400
-        except postgrest.exceptions.APIError as e:
-            logger.error(f"Supabase API error checking user: {str(e)}")
+        except DatabaseAPIError as e:
+            logger.error(f"MongoDB API error checking user: {str(e)}")
             return jsonify({"error": f"Database error checking user: {str(e)}"}), 500
         except httpx.ConnectError as e:
-            logger.error(f"Connection error to Supabase: {str(e)}")
+            logger.error(f"Connection error to MongoDB: {str(e)}")
             return jsonify({"error": f"Failed to connect to database: {str(e)}"}), 503
 
-        scheme = "https" if request.is_secure else "http"
-        host = request.host
-        redirect_url = f"{scheme}://{host}/dashboard"
-
+        otp = generate_otp()
         session["signup_email"] = email
         session["signup_password"] = password
+        session["signup_otp"] = otp
+        session["signup_otp_expires_at"] = (
+            datetime.now(timezone.utc) + timedelta(minutes=10)
+        ).isoformat()
 
         try:
-            auth_response = supabase.auth.sign_up(
-                {
-                    "email": email,
-                    "password": password,
-                    "options": {"email_redirect_to": redirect_url},
-                }
-            )
-        except postgrest.exceptions.APIError as e:
-            logger.error(f"Supabase API error during signup: {str(e)}")
-            return (
-                jsonify(
-                    {
-                        "error": f"Failed to process signup due to database error: {str(e)}"
-                    }
-                ),
-                500,
-            )
-        except httpx.ConnectError as e:
-            logger.error(f"Connection error to Supabase during signup: {str(e)}")
-            return jsonify({"error": f"Failed to connect to database: {str(e)}"}), 503
-
-        if not auth_response.user:
-            logger.warning("Failed to initiate signup process")
-            return jsonify({"error": "Failed to initiate signup process"}), 400
+            send_signup_otp(email, otp)
+        except Exception as e:
+            logger.error(f"SMTP error during signup OTP delivery: {str(e)}")
+            return jsonify({"error": "Failed to send OTP email"}), 500
 
         logger.info(f"Signup OTP sent for email: {email}")
         return jsonify({"message": "OTP sent to your email", "email": email}), 200
@@ -774,34 +967,26 @@ def verify_otp():
             logger.warning("Session expired during OTP verification")
             return jsonify({"error": "Session expired. Please try again"}), 400
 
-        supabase = lazy_init.get_supabase()
-        try:
-            verify_response = supabase.auth.verify_otp(
-                {"email": email, "token": otp, "type": "signup"}
-            )
-        except postgrest.exceptions.APIError as e:
-            logger.error(f"Supabase API error during OTP verification: {str(e)}")
-            return (
-                jsonify(
-                    {"error": f"Failed to verify OTP due to database error: {str(e)}"}
-                ),
-                400,
-            )
-        except httpx.ConnectError as e:
-            logger.error(
-                f"Connection error to Supabase during OTP verification: {str(e)}"
-            )
-            return jsonify({"error": f"Failed to connect to database: {str(e)}"}), 503
+        expected_otp = session.get("signup_otp")
+        expires_at = session.get("signup_otp_expires_at")
+        if not expected_otp or not expires_at:
+            logger.warning("OTP session data missing")
+            return jsonify({"error": "Session expired. Please try again"}), 400
 
-        if not verify_response.user:
+        if datetime.now(timezone.utc) > datetime.fromisoformat(expires_at):
+            logger.warning("Expired OTP provided")
+            return jsonify({"error": "OTP expired. Please request a new code"}), 400
+
+        if not secrets.compare_digest(str(expected_otp), str(otp)):
             logger.warning("Invalid OTP provided")
             return jsonify({"error": "Invalid OTP"}), 400
 
-        user_id = verify_response.user.id
+        database = lazy_init.get_database()
+        user_id = str(uuid.uuid4())
 
         try:
             result = (
-                supabase.table("users")
+                database.table("users")
                 .insert(
                     {
                         "id": user_id,
@@ -812,11 +997,11 @@ def verify_otp():
                 )
                 .execute()
             )
-        except postgrest.exceptions.APIError as e:
-            logger.error(f"Supabase API error inserting user: {str(e)}")
+        except DatabaseAPIError as e:
+            logger.error(f"MongoDB API error inserting user: {str(e)}")
             return jsonify({"error": f"Failed to create user record: {str(e)}"}), 500
         except httpx.ConnectError as e:
-            logger.error(f"Connection error to Supabase inserting user: {str(e)}")
+            logger.error(f"Connection error to MongoDB inserting user: {str(e)}")
             return jsonify({"error": f"Failed to connect to database: {str(e)}"}), 503
 
         if not result.data:
@@ -827,6 +1012,8 @@ def verify_otp():
 
         session.pop("signup_email", None)
         session.pop("signup_password", None)
+        session.pop("signup_otp", None)
+        session.pop("signup_otp_expires_at", None)
 
         logger.info(f"User verified and created: {email}")
         return (
@@ -850,23 +1037,22 @@ def login():
     """
     Authenticates users and issues high-entropy JWT tokens for session management.
 
-    Uses Supabase as the identity provider and validates credentials against
-    the secondary 'users' table for extended profile data.
+    Validates credentials against MongoDB and issues a JWT session token.
     """
     try:
         data = request.json
-        email = data.get("email")
+        email = (data.get("email") or "").strip().lower()
         password = data.get("password")
 
         if not email or not password:
             logger.warning("Missing email or password in login request")
             return jsonify({"error": "Email and password required"}), 400
 
-        supabase = lazy_init.get_supabase()
+        database = lazy_init.get_database()
         try:
-            result = supabase.table("users").select("*").eq("email", email).execute()
-        except postgrest.exceptions.APIError as e:
-            logger.error(f"Supabase API error during login: {str(e)}")
+            result = database.table("users").select("*").eq("email", email).execute()
+        except DatabaseAPIError as e:
+            logger.error(f"MongoDB API error during login: {str(e)}")
             return (
                 jsonify(
                     {
@@ -876,7 +1062,7 @@ def login():
                 500,
             )
         except httpx.ConnectError as e:
-            logger.error(f"Connection error to Supabase during login: {str(e)}")
+            logger.error(f"Connection error to MongoDB during login: {str(e)}")
             return jsonify({"error": f"Failed to connect to database: {str(e)}"}), 503
 
         if not result.data:
@@ -920,7 +1106,7 @@ def upload_pdf():
     3. PyMuPDF-based text extraction.
     4. AI-driven content summarization.
     5. Vector indexing in Pinecone for RAG-based search.
-    6. Persistence of metadata in Supabase DB.
+    6. Persistence of metadata in MongoDB.
     """
     try:
         user_id = request.current_user["user_id"]
@@ -959,14 +1145,14 @@ def upload_pdf():
                     ),
                     429,
                 )
-        except postgrest.exceptions.APIError as e:
-            logger.error(f"Supabase API error checking PDF count: {str(e)}")
+        except DatabaseAPIError as e:
+            logger.error(f"MongoDB API error checking PDF count: {str(e)}")
             return (
                 jsonify({"error": f"Database error checking upload limit: {str(e)}"}),
                 500,
             )
         except httpx.ConnectError as e:
-            logger.error(f"Connection error to Supabase: {str(e)}")
+            logger.error(f"Connection error to MongoDB: {str(e)}")
             return jsonify({"error": f"Failed to connect to database: {str(e)}"}), 503
         except Exception as e:
             logger.error(f"Unexpected error checking PDF count: {str(e)}")
@@ -991,7 +1177,7 @@ def upload_pdf():
             )
 
         try:
-            secure_url = upload_to_cloudinary(file_content, "raw", "smart-notes/pdfs")
+            secure_url = upload_to_cloudinary(file_content, "raw", "documindai/pdfs")
             logger.info(f"File uploaded to Cloudinary: {secure_url}")
         except TimeoutError:
             logger.error("Cloudinary upload timed out after 60 seconds")
@@ -1026,7 +1212,7 @@ def upload_pdf():
             logger.error("Summary generation timed out after 120 seconds")
             return jsonify({"error": "Summary generation timed out"}), 504
 
-        supabase = lazy_init.get_supabase()
+        database = lazy_init.get_database()
         try:
             note_data = {
                 "user_id": user_id,
@@ -1038,18 +1224,18 @@ def upload_pdf():
                 "pinecone_namespace": "",
                 "created_at": datetime.now(timezone.utc).isoformat(),
             }
-            result = supabase.table("notes").insert(note_data).execute()
+            result = database.table("notes").insert(note_data).execute()
             note = result.data[0]
             note_id = note["id"]
-            logger.info(f"Note {note_id} stored in Supabase for user {user_id}")
-        except postgrest.exceptions.APIError as e:
-            logger.error(f"Supabase API error storing note: {str(e)}")
+            logger.info(f"Note {note_id} stored in MongoDB for user {user_id}")
+        except DatabaseAPIError as e:
+            logger.error(f"MongoDB API error storing note: {str(e)}")
             return (
                 jsonify({"error": f"Failed to store PDF note in database: {str(e)}"}),
                 500,
             )
         except httpx.ConnectError as e:
-            logger.error(f"Connection error to Supabase storing note: {str(e)}")
+            logger.error(f"Connection error to MongoDB storing note: {str(e)}")
             return jsonify({"error": f"Failed to connect to database: {str(e)}"}), 503
 
         lazy_init.initialize_nltk()
@@ -1066,14 +1252,14 @@ def upload_pdf():
 
         if success and namespace:
             try:
-                supabase.table("notes").update({"pinecone_namespace": namespace}).eq(
+                database.table("notes").update({"pinecone_namespace": namespace}).eq(
                     "id", note_id
                 ).execute()
                 logger.info(
                     f"Successfully created Pinecone vector store for note {note_id}"
                 )
-            except postgrest.exceptions.APIError as e:
-                logger.error(f"Supabase API error updating namespace: {str(e)}")
+            except DatabaseAPIError as e:
+                logger.error(f"MongoDB API error updating namespace: {str(e)}")
                 return (
                     jsonify(
                         {"error": f"Failed to update vector store namespace: {str(e)}"}
@@ -1082,7 +1268,7 @@ def upload_pdf():
                 )
             except httpx.ConnectError as e:
                 logger.error(
-                    f"Connection error to Supabase updating namespace: {str(e)}"
+                    f"Connection error to MongoDB updating namespace: {str(e)}"
                 )
                 return (
                     jsonify({"error": f"Failed to connect to database: {str(e)}"}),
@@ -1115,11 +1301,11 @@ def upload_pdf():
 def delete_note(note_id):
     try:
         user_id = request.current_user["user_id"]
-        supabase = lazy_init.get_supabase()
+        database = lazy_init.get_database()
 
         try:
             note_result = (
-                supabase.table("notes")
+                database.table("notes")
                 .select("*")
                 .eq("id", note_id)
                 .eq("user_id", user_id)
@@ -1129,11 +1315,11 @@ def delete_note(note_id):
             if not note_result.data:
                 logger.warning(f"Note {note_id} not found for user {user_id}")
                 return jsonify({"error": "Note not found"}), 404
-        except postgrest.exceptions.APIError as e:
-            logger.error(f"Supabase API error retrieving note: {str(e)}")
+        except DatabaseAPIError as e:
+            logger.error(f"MongoDB API error retrieving note: {str(e)}")
             return jsonify({"error": f"Failed to retrieve note: {str(e)}"}), 500
         except httpx.ConnectError as e:
-            logger.error(f"Connection error to Supabase retrieving note: {str(e)}")
+            logger.error(f"Connection error to MongoDB retrieving note: {str(e)}")
             return jsonify({"error": f"Failed to connect to database: {str(e)}"}), 503
 
         note = note_result.data[0]
@@ -1161,17 +1347,17 @@ def delete_note(note_id):
             logger.error(f"Error deleting Pinecone vectors: {str(e)}")
 
         try:
-            supabase.table("chats").delete().eq("note_id", note_id).eq(
+            database.table("chats").delete().eq("note_id", note_id).eq(
                 "user_id", user_id
             ).execute()
-            supabase.table("notes").update(
+            database.table("notes").update(
                 {"deleted": True, "file_url": None, "pinecone_namespace": None}
             ).eq("id", note_id).eq("user_id", user_id).execute()
             logger.info(
                 f"Note {note_id} and associated chats soft-deleted for user {user_id}"
             )
-        except postgrest.exceptions.APIError as e:
-            logger.error(f"Supabase API error during note soft-deletion: {str(e)}")
+        except DatabaseAPIError as e:
+            logger.error(f"MongoDB API error during note soft-deletion: {str(e)}")
             return (
                 jsonify(
                     {
@@ -1181,7 +1367,7 @@ def delete_note(note_id):
                 500,
             )
         except httpx.ConnectError as e:
-            logger.error(f"Connection error to Supabase during soft-deletion: {str(e)}")
+            logger.error(f"Connection error to MongoDB during soft-deletion: {str(e)}")
             return jsonify({"error": f"Failed to connect to database: {str(e)}"}), 503
 
         return (
@@ -1209,7 +1395,7 @@ def chat():
             return jsonify({"error": "Message required"}), 400
 
         user_id = request.current_user["user_id"]
-        supabase = lazy_init.get_supabase()
+        database = lazy_init.get_database()
 
         now = datetime.now(timezone.utc)
         twenty_four_hours_ago = now - timedelta(hours=24)
@@ -1229,11 +1415,11 @@ def chat():
                     ),
                     429,
                 )
-        except postgrest.exceptions.APIError as e:
-            logger.error(f"Supabase API error checking chat count: {str(e)}")
+        except DatabaseAPIError as e:
+            logger.error(f"MongoDB API error checking chat count: {str(e)}")
             return jsonify({"error": f"Failed to check chat limit: {str(e)}"}), 500
         except httpx.ConnectError as e:
-            logger.error(f"Connection error to Supabase checking chat count: {str(e)}")
+            logger.error(f"Connection error to MongoDB checking chat count: {str(e)}")
             return jsonify({"error": f"Failed to connect to database: {str(e)}"}), 503
         except Exception as e:
             logger.error(f"Unexpected error checking chat count: {str(e)}")
@@ -1249,7 +1435,7 @@ def chat():
         if note_id:
             try:
                 note_result = (
-                    supabase.table("notes")
+                    database.table("notes")
                     .select("*")
                     .eq("id", note_id)
                     .eq("user_id", user_id)
@@ -1282,7 +1468,7 @@ def chat():
 
                 try:
                     chat_result = (
-                        supabase.table("chats")
+                        database.table("chats")
                         .select("user_message,ai_response")
                         .eq("user_id", user_id)
                         .eq("note_id", note_id)
@@ -1292,10 +1478,8 @@ def chat():
                     )
                     if chat_result.data:
                         chat_history = chat_result.data
-                except postgrest.exceptions.APIError as e:
-                    logger.error(
-                        f"Supabase API error retrieving chat history: {str(e)}"
-                    )
+                except DatabaseAPIError as e:
+                    logger.error(f"MongoDB API error retrieving chat history: {str(e)}")
                     return (
                         jsonify(
                             {"error": f"Failed to retrieve chat history: {str(e)}"}
@@ -1304,17 +1488,17 @@ def chat():
                     )
                 except httpx.ConnectError as e:
                     logger.error(
-                        f"Connection error to Supabase retrieving chat history: {str(e)}"
+                        f"Connection error to MongoDB retrieving chat history: {str(e)}"
                     )
                     return (
                         jsonify({"error": f"Failed to connect to database: {str(e)}"}),
                         503,
                     )
-            except postgrest.exceptions.APIError as e:
-                logger.error(f"Supabase API error retrieving note: {str(e)}")
+            except DatabaseAPIError as e:
+                logger.error(f"MongoDB API error retrieving note: {str(e)}")
                 return jsonify({"error": f"Failed to retrieve note: {str(e)}"}), 500
             except httpx.ConnectError as e:
-                logger.error(f"Connection error to Supabase retrieving note: {str(e)}")
+                logger.error(f"Connection error to MongoDB retrieving note: {str(e)}")
                 return (
                     jsonify({"error": f"Failed to connect to database: {str(e)}"}),
                     503,
@@ -1386,13 +1570,13 @@ Construct an authoritative, strictly grounded analysis. Prioritize factual accur
                 "ai_response": formatted_response,
                 "created_at": datetime.now(timezone.utc).isoformat(),
             }
-            supabase.table("chats").insert(chat_data).execute()
-            logger.info(f"Chat stored in Supabase for user {user_id}, note {note_id}")
-        except postgrest.exceptions.APIError as e:
-            logger.error(f"Supabase API error storing chat: {str(e)}")
+            database.table("chats").insert(chat_data).execute()
+            logger.info(f"Chat stored in MongoDB for user {user_id}, note {note_id}")
+        except DatabaseAPIError as e:
+            logger.error(f"MongoDB API error storing chat: {str(e)}")
             return jsonify({"error": f"Failed to store chat: {str(e)}"}), 500
         except httpx.ConnectError as e:
-            logger.error(f"Connection error to Supabase storing chat: {str(e)}")
+            logger.error(f"Connection error to MongoDB storing chat: {str(e)}")
             return jsonify({"error": f"Failed to connect to database: {str(e)}"}), 503
 
         logger.info(f"Chat response generated for user {user_id}, note {note_id}")
@@ -1408,10 +1592,10 @@ Construct an authoritative, strictly grounded analysis. Prioritize factual accur
 def get_notes():
     try:
         user_id = request.current_user["user_id"]
-        supabase = lazy_init.get_supabase()
+        database = lazy_init.get_database()
         try:
             result = (
-                supabase.table("notes")
+                database.table("notes")
                 .select("*")
                 .eq("user_id", user_id)
                 .eq("deleted", False)
@@ -1421,11 +1605,11 @@ def get_notes():
             notes = result.data
             logger.info(f"Retrieved {len(notes)} notes for user {user_id}")
             return jsonify({"notes": notes}), 200
-        except postgrest.exceptions.APIError as e:
-            logger.error(f"Supabase API error retrieving notes: {str(e)}")
+        except DatabaseAPIError as e:
+            logger.error(f"MongoDB API error retrieving notes: {str(e)}")
             return jsonify({"error": f"Failed to retrieve notes: {str(e)}"}), 500
         except httpx.ConnectError as e:
-            logger.error(f"Connection error to Supabase retrieving notes: {str(e)}")
+            logger.error(f"Connection error to MongoDB retrieving notes: {str(e)}")
             return jsonify({"error": f"Failed to connect to database: {str(e)}"}), 503
     except Exception as e:
         logger.error(f"Unexpected error during notes retrieval: {str(e)}")
@@ -1444,10 +1628,10 @@ def rename_note(note_id):
             logger.warning("Missing new title in rename request")
             return jsonify({"error": "New title is required"}), 400
 
-        supabase = lazy_init.get_supabase()
+        database = lazy_init.get_database()
         try:
             note_result = (
-                supabase.table("notes")
+                database.table("notes")
                 .select("*")
                 .eq("id", note_id)
                 .eq("user_id", user_id)
@@ -1457,24 +1641,24 @@ def rename_note(note_id):
             if not note_result.data:
                 logger.warning(f"Note {note_id} not found for user {user_id}")
                 return jsonify({"error": "Note not found"}), 404
-        except postgrest.exceptions.APIError as e:
-            logger.error(f"Supabase API error retrieving note: {str(e)}")
+        except DatabaseAPIError as e:
+            logger.error(f"MongoDB API error retrieving note: {str(e)}")
             return jsonify({"error": f"Failed to retrieve note: {str(e)}"}), 500
         except httpx.ConnectError as e:
-            logger.error(f"Connection error to Supabase retrieving note: {str(e)}")
+            logger.error(f"Connection error to MongoDB retrieving note: {str(e)}")
             return jsonify({"error": f"Failed to connect to database: {str(e)}"}), 503
 
         try:
-            supabase.table("notes").update({"title": new_title}).eq("id", note_id).eq(
+            database.table("notes").update({"title": new_title}).eq("id", note_id).eq(
                 "user_id", user_id
             ).execute()
             logger.info(f"Note {note_id} renamed to {new_title} for user {user_id}")
             return jsonify({"message": "Note renamed successfully"}), 200
-        except postgrest.exceptions.APIError as e:
-            logger.error(f"Supabase API error renaming note: {str(e)}")
+        except DatabaseAPIError as e:
+            logger.error(f"MongoDB API error renaming note: {str(e)}")
             return jsonify({"error": f"Failed to rename note: {str(e)}"}), 500
         except httpx.ConnectError as e:
-            logger.error(f"Connection error to Supabase renaming note: {str(e)}")
+            logger.error(f"Connection error to MongoDB renaming note: {str(e)}")
             return jsonify({"error": f"Failed to connect to database: {str(e)}"}), 503
 
     except Exception as e:
@@ -1487,10 +1671,10 @@ def rename_note(note_id):
 def get_chat_history(note_id):
     try:
         user_id = request.current_user["user_id"]
-        supabase = lazy_init.get_supabase()
+        database = lazy_init.get_database()
         try:
             note_result = (
-                supabase.table("notes")
+                database.table("notes")
                 .select("*")
                 .eq("id", note_id)
                 .eq("user_id", user_id)
@@ -1500,15 +1684,15 @@ def get_chat_history(note_id):
             if not note_result.data:
                 logger.warning(f"Note {note_id} not found for user {user_id}")
                 return jsonify({"error": "Note not found"}), 404
-        except postgrest.exceptions.APIError as e:
-            logger.error(f"Supabase API error retrieving note: {str(e)}")
+        except DatabaseAPIError as e:
+            logger.error(f"MongoDB API error retrieving note: {str(e)}")
             return jsonify({"error": f"Failed to retrieve note: {str(e)}"}), 500
         except httpx.ConnectError as e:
-            logger.error(f"Connection error to Supabase retrieving note: {str(e)}")
+            logger.error(f"Connection error to MongoDB retrieving note: {str(e)}")
             return jsonify({"error": f"Failed to connect to database: {str(e)}"}), 503
         try:
             result = (
-                supabase.table("chats")
+                database.table("chats")
                 .select("user_message, ai_response, created_at")
                 .eq("user_id", user_id)
                 .eq("note_id", note_id)
@@ -1526,12 +1710,12 @@ def get_chat_history(note_id):
                 f"Retrieved {len(history)} chat messages for user {user_id}, note {note_id}"
             )
             return jsonify({"history": history}), 200
-        except postgrest.exceptions.APIError as e:
-            logger.error(f"Supabase API error retrieving chat history: {str(e)}")
+        except DatabaseAPIError as e:
+            logger.error(f"MongoDB API error retrieving chat history: {str(e)}")
             return jsonify({"error": f"Failed to fetch chat history: {str(e)}"}), 500
         except httpx.ConnectError as e:
             logger.error(
-                f"Connection error to Supabase retrieving chat history: {str(e)}"
+                f"Connection error to MongoDB retrieving chat history: {str(e)}"
             )
             return jsonify({"error": f"Failed to connect to database: {str(e)}"}), 503
     except Exception as e:
@@ -1544,10 +1728,10 @@ def get_chat_history(note_id):
 def get_summary(note_id):
     try:
         user_id = request.current_user["user_id"]
-        supabase = lazy_init.get_supabase()
+        database = lazy_init.get_database()
         try:
             result = (
-                supabase.table("notes")
+                database.table("notes")
                 .select("summary")
                 .eq("id", note_id)
                 .eq("user_id", user_id)
@@ -1557,8 +1741,8 @@ def get_summary(note_id):
             if not result.data:
                 return jsonify({"error": "Note not found"}), 404
             return jsonify({"summary": result.data[0]["summary"]}), 200
-        except postgrest.exceptions.APIError as e:
-            logger.error(f"Supabase API error retrieving summary: {str(e)}")
+        except DatabaseAPIError as e:
+            logger.error(f"MongoDB API error retrieving summary: {str(e)}")
             return jsonify({"error": f"Failed to retrieve summary: {str(e)}"}), 500
     except Exception as e:
         logger.error(f"Unexpected error during summary retrieval: {str(e)}")
@@ -1570,7 +1754,7 @@ def get_summary(note_id):
 def change_password():
     try:
         data = request.json
-        email = data.get("email")
+        email = (data.get("email") or "").strip().lower()
         old_password = data.get("old_password")
         new_password = data.get("new_password")
 
@@ -1589,10 +1773,10 @@ def change_password():
             logger.warning("New password too short")
             return jsonify({"error": "New password must be at least 6 characters"}), 400
 
-        supabase = lazy_init.get_supabase()
+        database = lazy_init.get_database()
         try:
             user = (
-                supabase.table("users")
+                database.table("users")
                 .select("id, email, password")
                 .eq("email", email)
                 .execute()
@@ -1600,26 +1784,24 @@ def change_password():
             if not user.data or user.data[0]["password"] != old_password:
                 logger.warning(f"Invalid email or old password for user: {email}")
                 return jsonify({"error": "Invalid email or old password"}), 401
-        except postgrest.exceptions.APIError as e:
-            logger.error(f"Supabase API error verifying user credentials: {str(e)}")
+        except DatabaseAPIError as e:
+            logger.error(f"MongoDB API error verifying user credentials: {str(e)}")
             return jsonify({"error": f"Failed to verify credentials: {str(e)}"}), 500
         except httpx.ConnectError as e:
-            logger.error(
-                f"Connection error to Supabase verifying credentials: {str(e)}"
-            )
+            logger.error(f"Connection error to MongoDB verifying credentials: {str(e)}")
             return jsonify({"error": f"Failed to connect to database: {str(e)}"}), 503
 
         try:
-            supabase.table("users").update({"password": new_password}).eq(
+            database.table("users").update({"password": new_password}).eq(
                 "email", email
             ).execute()
             logger.info(f"Password changed successfully for user: {email}")
             return jsonify({"message": "Password changed successfully"}), 200
-        except postgrest.exceptions.APIError as e:
-            logger.error(f"Supabase API error updating password: {str(e)}")
+        except DatabaseAPIError as e:
+            logger.error(f"MongoDB API error updating password: {str(e)}")
             return jsonify({"error": f"Failed to update password: {str(e)}"}), 500
         except httpx.ConnectError as e:
-            logger.error(f"Connection error to Supabase updating password: {str(e)}")
+            logger.error(f"Connection error to MongoDB updating password: {str(e)}")
             return jsonify({"error": f"Failed to connect to database: {str(e)}"}), 503
 
     except Exception as e:
@@ -1633,11 +1815,11 @@ def export_note_to_pdf(note_id):
     try:
         user_id = request.current_user["user_id"]
         logger.info(f"Exporting note {note_id} to PDF for user {user_id}")
-        supabase = lazy_init.get_supabase()
+        database = lazy_init.get_database()
 
         try:
             note_result = (
-                supabase.table("notes")
+                database.table("notes")
                 .select("title, summary")
                 .eq("id", note_id)
                 .eq("user_id", user_id)
@@ -1648,16 +1830,16 @@ def export_note_to_pdf(note_id):
                 logger.warning(f"Note {note_id} not found for user {user_id}")
                 return jsonify({"error": "Note not found"}), 404
             note = note_result.data[0]
-        except postgrest.exceptions.APIError as e:
-            logger.error(f"Supabase API error retrieving note: {str(e)}")
+        except DatabaseAPIError as e:
+            logger.error(f"MongoDB API error retrieving note: {str(e)}")
             return jsonify({"error": f"Failed to retrieve note: {str(e)}"}), 500
         except httpx.ConnectError as e:
-            logger.error(f"Connection error to Supabase retrieving note: {str(e)}")
+            logger.error(f"Connection error to MongoDB retrieving note: {str(e)}")
             return jsonify({"error": f"Failed to connect to database: {str(e)}"}), 503
 
         try:
             chat_result = (
-                supabase.table("chats")
+                database.table("chats")
                 .select("user_message, ai_response, created_at")
                 .eq("user_id", user_id)
                 .eq("note_id", note_id)
@@ -1666,12 +1848,12 @@ def export_note_to_pdf(note_id):
             )
             chats = chat_result.data if chat_result.data else []
             logger.info(f"Retrieved {len(chats)} chat messages for note {note_id}")
-        except postgrest.exceptions.APIError as e:
-            logger.error(f"Supabase API error retrieving chat history: {str(e)}")
+        except DatabaseAPIError as e:
+            logger.error(f"MongoDB API error retrieving chat history: {str(e)}")
             return jsonify({"error": f"Failed to fetch chat history: {str(e)}"}), 500
         except httpx.ConnectError as e:
             logger.error(
-                f"Connection error to Supabase retrieving chat history: {str(e)}"
+                f"Connection error to MongoDB retrieving chat history: {str(e)}"
             )
             return jsonify({"error": f"Failed to connect to database: {str(e)}"}), 503
 
@@ -1891,6 +2073,267 @@ def export_note_to_pdf(note_id):
 
     except Exception as e:
         logger.error(f"Unexpected error during PDF export: {str(e)}")
+        return jsonify({"error": f"Unexpected error: {str(e)}"}), 500
+
+
+@app.route("/api/notes/<note_id>/export-chat", methods=["GET"])
+@require_auth
+def export_chat_to_pdf(note_id):
+    try:
+        user_id = request.current_user["user_id"]
+        logger.info(f"Exporting chat {note_id} to PDF for user {user_id}")
+        database = lazy_init.get_database()
+
+        try:
+            note_result = (
+                database.table("notes")
+                .select("title")
+                .eq("id", note_id)
+                .eq("user_id", user_id)
+                .eq("deleted", False)
+                .execute()
+            )
+            if not note_result.data:
+                logger.warning(f"Note {note_id} not found for user {user_id}")
+                return jsonify({"error": "Note not found"}), 404
+            note = note_result.data[0]
+        except DatabaseAPIError as e:
+            logger.error(f"MongoDB API error retrieving note: {str(e)}")
+            return jsonify({"error": f"Failed to retrieve note: {str(e)}"}), 500
+        except httpx.ConnectError as e:
+            logger.error(f"Connection error to MongoDB retrieving note: {str(e)}")
+            return jsonify({"error": f"Failed to connect to database: {str(e)}"}), 503
+
+        try:
+            chat_result = (
+                database.table("chats")
+                .select("user_message, ai_response, created_at")
+                .eq("user_id", user_id)
+                .eq("note_id", note_id)
+                .order("created_at", desc=False)
+                .execute()
+            )
+            chats = chat_result.data if chat_result.data else []
+            logger.info(f"Retrieved {len(chats)} chat messages for note {note_id}")
+        except DatabaseAPIError as e:
+            logger.error(f"MongoDB API error retrieving chat history: {str(e)}")
+            return jsonify({"error": f"Failed to fetch chat history: {str(e)}"}), 500
+        except httpx.ConnectError as e:
+            logger.error(
+                f"Connection error to MongoDB retrieving chat history: {str(e)}"
+            )
+            return jsonify({"error": f"Failed to connect to database: {str(e)}"}), 503
+
+        buffer = BytesIO()
+        doc = SimpleDocTemplate(
+            buffer,
+            pagesize=letter,
+            rightMargin=72,
+            leftMargin=72,
+            topMargin=72,
+            bottomMargin=18,
+        )
+        styles = getSampleStyleSheet()
+
+        title_style = ParagraphStyle(
+            "TitleStyle",
+            parent=styles["Title"],
+            fontSize=24,
+            spaceAfter=20,
+            textColor=colors.HexColor("#667eea"),
+            alignment=TA_LEFT,
+            fontName="Helvetica-Bold",
+        )
+        heading_style = ParagraphStyle(
+            "HeadingStyle",
+            parent=styles["Heading1"],
+            fontSize=16,
+            spaceAfter=12,
+            spaceBefore=20,
+            textColor=colors.HexColor("#333333"),
+            fontName="Helvetica-Bold",
+        )
+        subheading_style = ParagraphStyle(
+            "SubHeadingStyle",
+            parent=styles["Heading2"],
+            fontSize=14,
+            spaceAfter=8,
+            textColor=colors.HexColor("#5a6fd8"),
+            fontName="Helvetica-Bold",
+        )
+        body_style = ParagraphStyle(
+            "BodyStyle",
+            parent=styles["BodyText"],
+            fontSize=12,
+            spaceAfter=8,
+            textColor=colors.HexColor("#555555"),
+            alignment=TA_JUSTIFY,
+            leading=16,
+        )
+        question_style = ParagraphStyle(
+            "QuestionStyle",
+            parent=body_style,
+            fontSize=12,
+            textColor=colors.HexColor("#667eea"),
+            fontName="Helvetica-Oblique",
+            spaceBefore=12,
+        )
+        answer_style = ParagraphStyle(
+            "AnswerStyle",
+            parent=body_style,
+            fontSize=12,
+            textColor=colors.HexColor("#333333"),
+            spaceBefore=6,
+        )
+        code_style = ParagraphStyle(
+            "CodeStyle",
+            fontName="Courier",
+            fontSize=10,
+            backColor=colors.HexColor("#f8f9fa"),
+            borderPadding=12,
+            borderWidth=1,
+            borderColor=colors.HexColor("#e1e5e9"),
+            leading=18,
+            spaceBefore=12,
+            spaceAfter=12,
+            textColor=colors.HexColor("#333333"),
+            spaceShrinkage=0.0,
+            allowWidows=0,
+            allowOrphans=0,
+        )
+        highlight_style = ParagraphStyle(
+            "HighlightStyle",
+            parent=body_style,
+            backColor=colors.HexColor("#f0f2ff"),
+            borderPadding=3,
+            borderWidth=1,
+            borderColor=colors.HexColor("#667eea"),
+        )
+
+        story = []
+
+        def html_to_reportlab(tag):
+            markup = ""
+            for child in tag.contents:
+                if isinstance(child, str):
+                    markup += (
+                        child.replace("&", "&amp;")
+                        .replace("<", "&lt;")
+                        .replace(">", "&gt;")
+                    )
+                elif child.name == "strong" or child.name == "b":
+                    markup += f"<b>{html_to_reportlab(child)}</b>"
+                elif child.name == "em" or child.name == "i":
+                    markup += f"<i>{html_to_reportlab(child)}</i>"
+                elif child.name == "code":
+                    markup += f'<font backcolor="#f0f2ff" color="#6b4800">{html_to_reportlab(child)}</font>'
+                elif child.name == "u":
+                    markup += f"<u>{html_to_reportlab(child)}</u>"
+                elif child.name == "strike":
+                    markup += f"<strike>{html_to_reportlab(child)}</strike>"
+                elif child.name:
+                    markup += html_to_reportlab(child)
+            return markup
+
+        def parse_html_tag(tag, style, code_style, highlight_style):
+            if not tag:
+                return None
+            if tag.name == "p":
+                marked_up = html_to_reportlab(tag)
+                return Paragraph(marked_up, style)
+            elif tag.name in ["h1", "h2", "h3", "h4", "h5", "h6"]:
+                level = int(tag.name[1])
+                h_style = heading_style if level <= 2 else subheading_style
+                marked_up = html_to_reportlab(tag)
+                return Paragraph(marked_up, h_style)
+            elif tag.name == "ol" or tag.name == "ul":
+                bullet_type = "1" if tag.name == "ol" else "bullet"
+                list_items = []
+                for li in tag.find_all("li", recursive=False):
+                    li_elem = parse_html_tag(li, style, code_style, highlight_style)
+                    if li_elem:
+                        list_items.append(ListItem(li_elem))
+                return ListFlowable(
+                    list_items,
+                    bulletType=bullet_type,
+                    start="disc" if tag.name == "ul" else 1,
+                    leftIndent=20,
+                )
+            elif tag.name == "li":
+                marked_up = html_to_reportlab(tag)
+                return Paragraph(marked_up, style)
+            elif tag.name == "pre":
+                code_tag = tag.find("code")
+                code_text = (code_tag.text if code_tag else tag.text) or ""
+                return Preformatted(code_text, code_style, dedent=0)
+            elif tag.name == "code":
+                marked_up = html_to_reportlab(tag)
+                return Paragraph(marked_up, highlight_style)
+            elif tag.string:
+                return Paragraph(tag.string.strip(), style)
+            else:
+                children = []
+                for child in tag.children:
+                    child_elem = parse_html_tag(
+                        child, style, code_style, highlight_style
+                    )
+                    if child_elem:
+                        if isinstance(child_elem, list):
+                            children.extend(child_elem)
+                        else:
+                            children.append(child_elem)
+                return children if children else None
+
+        def parse_html_content(
+            html_content, content_style, code_style, highlight_style
+        ):
+            if not html_content:
+                return [Paragraph("No content available.", content_style)]
+
+            soup = BeautifulSoup(html_content, "html.parser")
+            elements = []
+            for tag in soup.children:
+                elem = parse_html_tag(tag, content_style, code_style, highlight_style)
+                if elem:
+                    if isinstance(elem, list):
+                        elements.extend(elem)
+                    else:
+                        elements.append(elem)
+            return elements
+
+        story.append(Paragraph(f"Chat History: {note['title']}", title_style))
+        story.append(Spacer(1, 24))
+        if chats:
+            for i, chat in enumerate(chats, 1):
+                story.append(Paragraph(f"{i}. Question", subheading_style))
+                story.append(Paragraph(chat["user_message"], question_style))
+                story.append(Spacer(1, 12))
+                story.append(Paragraph("Answer", subheading_style))
+                story.extend(
+                    parse_html_content(
+                        chat["ai_response"], answer_style, code_style, highlight_style
+                    )
+                )
+                story.append(Spacer(1, 36))
+        else:
+            story.append(Paragraph("No chat history available.", body_style))
+
+        doc.build(story)
+        buffer.seek(0)
+        pdf_data = buffer.getvalue()
+        buffer.close()
+
+        logger.info(f"Chat PDF generated successfully for note {note_id}")
+        return Response(
+            pdf_data,
+            mimetype="application/pdf",
+            headers={
+                "Content-Disposition": f"attachment; filename={note['title']}_chat.pdf"
+            },
+        )
+
+    except Exception as e:
+        logger.error(f"Unexpected error during chat PDF export: {str(e)}")
         return jsonify({"error": f"Unexpected error: {str(e)}"}), 500
 
 

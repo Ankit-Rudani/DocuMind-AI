@@ -5,4 +5,4 @@ Allow: /home
 Disallow: /dashboard
 Disallow: /api/
 
-Sitemap: https://smartnotes.example.com/sitemap.xml
+Sitemap: https://documindai.example.com/sitemap.xml

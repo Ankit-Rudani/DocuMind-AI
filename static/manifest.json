@@ -1,6 +1,6 @@
 {
-  "name": "Smart Notes - AI Powered Academic Assistant",
-  "short_name": "SmartNotes",
+  "name": "DocuMindAI - AI Powered Academic Assistant",
+  "short_name": "DocuMindAI",
   "description": "AI-powered academic assistant for PDF summarization and interactive Q&A.",
   "start_url": "/home",
   "display": "standalone",

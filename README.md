@@ -1,378 +1,86 @@
-# 📚 Smart Academic Notes Generator
+# DocuMindAI
 
-> **The Elite AI Engine for Academic Synthesis.**
-> Transform complex PDFs and lecture notes into structured knowledge in seconds.
+DocuMindAI is a Flask-based AI study assistant that uploads PDFs, extracts text,
+creates AI summaries, stores searchable vectors in Pinecone, and lets users chat
+with their documents.
 
----
+## Tech Stack
 
-## 📖 Advanced Documentation
-For deep technical insights and developer-focused guides, please refer to:
-- [🏗️ System Architecture](./ARCHITECTURE.md) - RAG Pipeline & Data Flow.
-- [📡 API Reference Manual](./API_REFERENCE.md) - REST Endpoints & Authentication.
-- [📝 Developer Setup](./setup.py) - Environment Initialization Script.
+- Backend: Flask, Python
+- Database: MongoDB
+- Authentication: JWT with SMTP email OTP during signup
+- AI: Google Gemini, Hugging Face embeddings
+- Vector search: Pinecone
+- File storage: Cloudinary
+- Frontend: HTML, CSS, JavaScript
 
----
+## Quick Start
 
-## ✨ Enterprise Features
+1. Install dependencies.
 
-### 🟢 Free Tier
-- Upload PDFs & audio files (up to 5MB)
-- Basic AI-powered summarization
-- Interactive chat with uploaded content
-- Visual mind maps
-- Limited chat history
-
-### 🔵 Premium Tier
-- Upload large files (up to 100MB)
-- Advanced detailed summarization
-- Extended chat history
-- Priority processing
-- Enhanced mind maps
-
-## 🛠️ Tech Stack
-
-- **Backend**: Flask, Python
-- **AI/ML**: Google Gemini Pro, LangChain, FAISS
-- **Database**: Supabase (PostgreSQL)
-- **File Storage**: Cloudinary
-- **Frontend**: HTML, CSS, JavaScript, D3.js
-- **Authentication**: JWT-based auth
-
-## 🚀 Quick Start
-
-### Prerequisites
-
-1. **Python 3.8+**
-2. **Supabase Account** - [Sign up here](https://supabase.com)
-3. **Google AI Studio API Key** - [Get key here](https://makersuite.google.com/app/apikey)
-4. **Cloudinary Account** - [Sign up here](https://cloudinary.com)
-
-### Installation
-
-1. **Clone the repository**
 ```bash
-git clone <repository-url>
-cd smart-notes-generator
-```
-
-2. **Run the automated setup**
-```bash
-python setup.py
-```
-
-3. **Manual setup (alternative)**
-```bash
-# Install dependencies
 pip install -r requirements.txt
-
-# Copy environment file
-cp .env.example .env
 ```
 
-4. **Configure environment variables**
+2. Configure `.env`.
 
-Edit `.env` file with your credentials:
 ```env
-SUPABASE_URL=https://your-project.supabase.co
-SUPABASE_KEY=your-supabase-anon-key
-GOOGLE_API_KEY=your-google-gemini-api-key
-CLOUDINARY_CLOUD_NAME=your-cloud-name
-CLOUDINARY_API_KEY=your-api-key
-CLOUDINARY_API_SECRET=your-api-secret
-JWT_SECRET=your-super-secret-jwt-key
-```
-
-5. **Set up Supabase database**
-   - Go to your Supabase dashboard
-   - Navigate to SQL Editor
-   - Run the SQL commands from `supabase_schema.sql`
-
-6. **Run the application**
-```bash
-python app.py
-```
-
-Visit `http://localhost:5000` in your browser.
-
-## 📁 Project Structure
-
-```
-smart-notes-generator/
-├── app.py                    # Main Flask application
-├── requirements.txt          # Python dependencies
-├── setup.py                 # Automated setup script
-├── .env.example             # Environment variables template
-├── supabase_schema.sql      # Database schema
-├── README.md                # This file
-└── templates/               # HTML templates
-    ├── index.html           # Login/signup page (with CSS/JS)
-    └── dashboard.html       # Main dashboard (with CSS/JS)
-```
-
-## 🎯 Application Architecture
-
-### **Backend (`app.py`)**
-- **All-in-one Flask backend** with complete functionality
-- **Google Gemini Pro** integration for AI processing
-- **Supabase** database operations
-- **Cloudinary** file storage
-- **LangChain + FAISS** for document retrieval
-- **JWT authentication** with tier management
-
-### **Frontend Templates**
-- **`templates/index.html`** - Complete login/signup interface
-- **`templates/dashboard.html`** - Full-featured dashboard
-- **Self-contained files** with embedded CSS and JavaScript
-- **Responsive design** with mobile support
-
-### **Key Features**
-
-#### **File Processing Pipeline**
-1. **PDF Upload** → Text extraction → Chunking → Vector storage
-2. **Audio Upload** → Speech-to-text → Processing → Storage
-3. **AI Processing** → Summarization + Mind map generation
-4. **Chat Integration** → RAG-based Q&A with document context
-
-#### **User Management**
-- **JWT-based authentication**
-- **Free vs Premium tiers**
-- **File size limits based on tier**
-- **Usage tracking and limitations**
-
-#### **AI-Powered Features**
-- **Smart Summarization** - Context-aware content summaries
-- **Mind Map Generation** - Visual topic relationships
-- **Intelligent Q&A** - Document-aware chat responses
-- **Speech Recognition** - Audio lecture transcription
-
-## 🔧 Configuration
-
-### **Service Setup**
-
-#### **1. Supabase Database**
-```bash
-# Create project at https://supabase.com
-# Copy URL and anon key to .env
-# Run SQL schema from supabase_schema.sql
-```
-
-#### **2. Google Gemini API**
-```bash
-# Get API key from https://makersuite.google.com
-# Add to .env as GOOGLE_API_KEY
-```
-
-#### **3. Cloudinary Storage**
-```bash
-# Create account at https://cloudinary.com
-# Get cloud_name, api_key, api_secret
-# Add credentials to .env
-```
-
-### **Environment Variables**
-```env
-# Required for functionality
-SUPABASE_URL=your-supabase-project-url
-SUPABASE_KEY=your-supabase-anon-key
-GOOGLE_API_KEY=your-gemini-api-key
-CLOUDINARY_CLOUD_NAME=your-cloud-name
-CLOUDINARY_API_KEY=your-cloudinary-key
-CLOUDINARY_API_SECRET=your-cloudinary-secret
-JWT_SECRET=random-secret-string
-
-# Optional
+MONGODB_URI=mongodb://localhost:27017/documindai
+GOOGLE_API_KEY=
+HUGGINGFACE_API_KEY=
+HUGGINGFACEHUB_API_TOKEN=
+CLOUDINARY_CLOUD_NAME=
+CLOUDINARY_API_KEY=
+CLOUDINARY_API_SECRET=
+JWT_SECRET=
+PINECONE_API_KEY=
+PINECONE_INDEX_NAME=documindai
 FLASK_ENV=development
 FLASK_DEBUG=True
+FLASK_SECRET_KEY=
+SMTP_SERVER=smtp.gmail.com
+SMTP_PORT=587
+SMTP_USERNAME=
+SMTP_PASSWORD=
+SMTP_SENDER=
 ```
 
-## 🎮 Usage
+3. Start MongoDB locally or point `MONGODB_URI` at your MongoDB deployment.
 
-### **1. User Registration**
-- Sign up with email/password
-- Choose Free or Premium tier
-- Automatic JWT token generation
+4. Optionally initialize indexes.
 
-### **2. File Upload**
-- **Drag & drop** or click to upload
-- **PDF files** - Academic papers, textbooks
-- **Audio files** - Lecture recordings (.mp3, .wav, .m4a)
-- **Automatic processing** with progress indicators
-
-### **3. Generated Content**
-- **Smart Summary** - AI-generated key points
-- **Mind Map** - Interactive D3.js visualization
-- **Chat Interface** - Ask questions about content
-
-### **4. Interactive Features**
-- **Real-time chat** with document context
-- **Persistent history** - Save conversations
-- **Multi-document** support with switching
-- **Responsive design** - Mobile-friendly
-
-## 🔍 API Endpoints
-
-### **Authentication**
-```
-POST /api/auth/signup    # Create account
-POST /api/auth/login     # User login
+```bash
+mongosh "mongodb://localhost:27017/documindai" database_mongodb.js
 ```
 
-### **File Management**
-```
-POST /api/upload/pdf     # Upload & process PDF
-POST /api/upload/audio   # Upload & process audio
-GET  /api/notes          # Get user's notes
-```
+5. Run the app.
 
-### **Chat System**
-```
-POST /api/chat                    # Send message
-GET  /api/chat/history/<note_id>  # Get chat history
-```
-
-### **Frontend Routes**
-```
-GET  /           # Login/signup page
-GET  /dashboard  # Main application dashboard
-```
-
-## 🚀 Deployment
-
-### **Local Development**
 ```bash
 python app.py
-# Access at http://localhost:5000
 ```
 
-### **Production Deployment**
+Open `http://localhost:5000`.
 
-#### **1. Environment Setup**
-```bash
-# Set production environment variables
-export FLASK_ENV=production
-export FLASK_DEBUG=False
+## Project Structure
+
+```text
+app.py                Main Flask application
+database_mongodb.js   MongoDB index setup
+requirements.txt      Python dependencies
+setup.py              Setup and verification helper
+send_email.py         SMTP utility for MongoDB users
+templates/            HTML templates
+static/               PWA and SEO assets
 ```
 
-#### **2. WSGI Server**
-```bash
-pip install gunicorn
-gunicorn -w 4 -b 0.0.0.0:5000 app:app
+## Core API
+
+```text
+POST /api/auth/signup       Send signup OTP by SMTP
+POST /api/auth/verify-otp   Verify OTP and create account
+POST /api/auth/login        Login and return JWT
+POST /api/upload            Upload and process PDF
+POST /api/chat              Ask questions about a note
+GET  /api/notes             List user notes
+GET  /api/notes/<id>/export Export note summary and chat history as PDF
 ```
-
-#### **3. Reverse Proxy (Nginx)**
-```nginx
-server {
-    listen 80;
-    server_name your-domain.com;
-    
-    location / {
-        proxy_pass http://localhost:5000;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-    }
-}
-```
-
-## 🔧 Customization
-
-### **Adding New AI Features**
-```python
-# In app.py, modify AI functions:
-def custom_analysis(text, user_tier):
-    model = genai.GenerativeModel('gemini-pro')
-    # Add custom prompt
-    return model.generate_content(prompt)
-```
-
-### **UI Modifications**
-```html
-<!-- Edit templates/dashboard.html -->
-<!-- Modify embedded CSS/JS for styling changes -->
-```
-
-### **Database Extensions**
-```sql
--- Add to supabase_schema.sql
-CREATE TABLE custom_features (
-    id UUID DEFAULT uuid_generate_v4() PRIMARY KEY,
-    -- Add custom fields
-);
-```
-
-## 🛠️ Troubleshooting
-
-### **Common Issues**
-
-#### **1. Database Connection**
-```bash
-# Check Supabase credentials
-# Verify RLS policies are enabled
-# Test connection in Supabase dashboard
-```
-
-#### **2. File Upload Problems**
-```bash
-# Verify Cloudinary credentials
-# Check file size limits
-# Ensure file types are supported
-```
-
-#### **3. AI Processing Errors**
-```bash
-# Validate Google API key
-# Check API quotas and limits
-# Verify model availability
-```
-
-#### **4. Authentication Issues**
-```bash
-# Check JWT secret configuration
-# Verify token expiration settings
-# Clear browser localStorage if needed
-```
-
-### **Debug Commands**
-```bash
-# Enable debug mode
-export FLASK_DEBUG=True
-python app.py
-
-# Check logs for detailed error messages
-# Use browser developer tools for frontend debugging
-```
-
-## 📊 Performance Optimization
-
-### **Backend Performance**
-- **Database indexing** for faster queries
-- **Caching strategies** for repeated AI operations
-- **Async processing** for file uploads
-- **Connection pooling** for database efficiency
-
-### **Frontend Performance**
-- **Lazy loading** for large documents
-- **Debounced search** for chat input
-- **Efficient re-rendering** for mind maps
-- **Mobile optimization** with responsive design
-
-## 🔒 Security Features
-
-- **JWT authentication** with secure tokens
-- **Row Level Security (RLS)** in Supabase
-- **File type validation** and size limits
-- **Input sanitization** for all user inputs
-- **CORS configuration** for API security
-- **Environment variable protection**
-
-## 🤝 Contributing
-
-1. **Fork the repository**
-2. **Create feature branch** (`git checkout -b feature/amazing-feature`)
-3. **Commit changes** (`git commit -m 'Add amazing feature'`)
-4. **Push to branch** (`git push origin feature/amazing-feature`)
-5. **Open Pull Request**
-
-## 📄 License
-
-This project is licensed under the MIT License - see the LICENSE file for details.
-

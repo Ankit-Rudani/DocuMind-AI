@@ -1,96 +1,73 @@
 """
-Smart Academic Notes - Email Distribution Engine
+DocuMindAI - SMTP Email Utility
 
-This module handles the bulk distribution of Magic Link authentication emails to users
-stored in the Supabase Auth system. It includes robust error handling, pagination,
-and rate-limiting logic to ensure reliable delivery across large user bases.
-
-Attributes:
-    SUPABASE_URL (str): The endpoint URL for the Supabase project.
-    SUPABASE_SERVICE_ROLE_KEY (str): Administrative key for authentication bypass.
+Sends a simple announcement email to users stored in MongoDB. The signup flow
+in app.py uses the same SMTP environment variables for OTP delivery.
 """
 
 import os
+import smtplib
+import ssl
 import time
+from email.message import EmailMessage
+
 from dotenv import load_dotenv
-from supabase import create_client, Client
+from pymongo import MongoClient
 
-load_dotenv()
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+load_dotenv(os.path.join(BASE_DIR, ".env"))
 
-# Configuration from environment variables
-SUPABASE_URL = os.getenv("SUPABASE_URL")
-SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+MONGODB_URI = os.getenv("MONGODB_URI")
+SMTP_SERVER = os.getenv("SMTP_SERVER")
+SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
+SMTP_USERNAME = os.getenv("SMTP_USERNAME")
+SMTP_PASSWORD = os.getenv("SMTP_PASSWORD")
+SMTP_SENDER = os.getenv("SMTP_SENDER") or SMTP_USERNAME
 
-if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
-    raise ValueError("Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY in .env file")
+if not all(
+    [MONGODB_URI, SMTP_SERVER, SMTP_PORT, SMTP_USERNAME, SMTP_PASSWORD, SMTP_SENDER]
+):
+    raise ValueError("Missing MongoDB or SMTP configuration in .env file")
 
-# Initialize Supabase client
-supabase: Client = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
+
+def send_email(recipient, subject, body):
+    message = EmailMessage()
+    message["Subject"] = subject
+    message["From"] = SMTP_SENDER
+    message["To"] = recipient
+    message.set_content(body)
+
+    context = ssl.create_default_context()
+    with smtplib.SMTP(SMTP_SERVER, SMTP_PORT, timeout=20) as smtp:
+        smtp.starttls(context=context)
+        smtp.login(SMTP_USERNAME, SMTP_PASSWORD)
+        smtp.send_message(message)
 
 
-def send_magic_link_emails_to_all_users():
-    """
-    Orchestrates the process of fetching all registered users and dispatching Magic Links.
+def send_emails_to_all_users(
+    subject="DocuMindAI update", body="Hello from DocuMindAI."
+):
+    client = MongoClient(MONGODB_URI, serverSelectionTimeoutMS=5000)
+    database = client.get_default_database()
+    users = list(database.users.find({}, {"email": 1, "_id": 0}))
 
-    This function performs the following steps:
-    1. Paginated retrieval of all users from Supabase Auth Admin API.
-    2. Iterative dispatch of One-Time Password (OTP) Magic Links.
-    3. Implementation of execution delays to stay within API rate limits.
-    4. Comprehensive logging of success and failure metrics.
+    success_count = 0
+    error_count = 0
+    for user in users:
+        email = user.get("email")
+        if not email:
+            continue
+        try:
+            send_email(email, subject, body)
+            print(f"Email sent successfully to {email}")
+            success_count += 1
+            time.sleep(0.5)
+        except Exception as e:
+            print(f"Error sending email to {email}: {str(e)}")
+            error_count += 1
 
-    Raises:
-        Exception: If the initial user fetch or network connectivity fails.
-    """
-    try:
-        # Fetch users with pagination
-        page = 1
-        per_page = 100  # Adjust based on Supabase limits
-        all_users = []
-
-        while True:
-            response = supabase.auth.admin.list_users(page=page, per_page=per_page)
-            users = response  # Response is a list of user objects
-            all_users.extend(users)
-            if len(users) < per_page:
-                break
-            page += 1
-            time.sleep(0.5)  # Avoid rate limits
-
-        print(f"Found {len(all_users)} users. Sending Magic Link emails...")
-
-        success_count = 0
-        error_count = 0
-
-        for user in all_users:
-            email = user.email
-            if not email:
-                print(f"Skipping user {user.id}: No email found.")
-                continue
-
-            try:
-                # Send Magic Link email using sign_in_with_otp
-                response = supabase.auth.sign_in_with_otp(
-                    {
-                        "email": email,
-                        "options": {
-                            "email_redirect_to": "https://smart-notes-xu33.onrender.com/"  # Customize redirect URL
-                        },
-                    }
-                )
-                print(f"Magic Link email sent successfully to {email}")
-                success_count += 1
-                time.sleep(0.5)  # Rate limiting to avoid hitting Supabase limits
-            except Exception as e:
-                print(f"Error sending Magic Link to {email}: {str(e)}")
-                error_count += 1
-
-        print(
-            f"\nSummary: {success_count} emails sent successfully, {error_count} failed."
-        )
-
-    except Exception as e:
-        print(f"Error fetching users: {str(e)}")
+    print(f"\nSummary: {success_count} emails sent successfully, {error_count} failed.")
 
 
 if __name__ == "__main__":
-    send_magic_link_emails_to_all_users()
+    send_emails_to_all_users()

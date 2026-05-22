@@ -1,7 +1,7 @@
-# 🏗️ Smart Academic Notes - System Architecture
+# 🏗️ DocuMindAI - System Architecture
 
 ## 1. Executive Overview
-Smart Academic Notes is a high-performance, AI-driven synthesis engine designed to transform unstructured academic content (PDFs, Audio) into structured, searchable knowledge. The system leverages a **Retrieval-Augmented Generation (RAG)** architecture to provide context-aware insights while maintaining strict data isolation.
+DocuMindAI is a high-performance, AI-driven synthesis engine designed to transform unstructured academic content (PDFs, Audio) into structured, searchable knowledge. The system leverages a **Retrieval-Augmented Generation (RAG)** architecture to provide context-aware insights while maintaining strict data isolation.
 
 ---
 
@@ -9,12 +9,12 @@ Smart Academic Notes is a high-performance, AI-driven synthesis engine designed 
 The platform is built on a modern, distributed architecture:
 
 - **Logic Layer**: Flask (Python 3.12) utilizing deferred initialization for optimized startup.
-- **Identity Provider**: Supabase Auth (JWT-based session management).
+- **Identity Provider**: Application-managed JWT with SMTP OTP verification.
 - **Intelligence Engine**: 
     - **LLM**: Google Gemini 2.5 Flash for high-speed summarization.
     - **Embeddings**: Hugging Face `all-MiniLM-L6-v2` for semantic representation.
 - **Storage Layer**:
-    - **Relational**: Supabase (PostgreSQL).
+    - **Document Database**: MongoDB for users, notes, and chats.
     - **Vector**: Pinecone (Serverless) for high-dimensional similarity search.
     - **Blob**: Cloudinary for raw media assets.
 
@@ -48,7 +48,7 @@ When a user interacts with a document:
 
 ## 5. Security & Rate Limiting
 - **Authentication**: All API endpoints (except Auth) require a Bearer JWT.
-- **Quota Management**: A dedicated middleware monitors Supabase to enforce a strict limit of 5 PDF uploads per 24 hours per user.
+- **Quota Management**: A dedicated middleware monitors MongoDB to enforce a strict limit of 5 PDF uploads per 24 hours per user.
 - **API Resilience**: The system implements an **Exponential Backoff** strategy (`rate_limit_llm`) to handle Google AI platform rate limits gracefully.
 
 ---
